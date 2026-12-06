@@ -1,0 +1,133 @@
+## oauth2-proxy-chart: values shared by every environment.
+##
+## This chart is an umbrella over two official charts, so every key below sits under
+## the name of the subchart it configures:
+##   oauth2-proxy: https://github.com/oauth2-proxy/manifests (chart 10.7.4, image 7.15.6)
+##   valkey:       https://github.com/valkey-io/valkey-helm   (chart 1.0.0, Valkey 9.1.3)
+## Upstream values reference: `helm show values` on each chart at the pinned version.
+##
+## The environment files (lcl/snbx.values.yaml) carry the two oauth2-proxy config files,
+## which hold the per-environment hosts: the alpha config (alphaConfig.configData:
+## provider, upstreams, injected headers) and the legacy oauth2_proxy.cfg
+## (config.configFile: cookie, session, routing, logging).
+##
+## WIRING BY FIXED NAMES. Helm cannot pass values between subcharts, so the two are
+## joined by names that must stay in step:
+##   - oauth2-proxy's fullname is the release name (it contains "oauth2-proxy"), so the
+##     Service is oauth2-proxy-rel, which Istio's ext-authz provider and the gateway
+##     routes name. Keep releaseName: oauth2-proxy-rel in the HelmRelease.
+##   - Valkey's Service is pinned to oauth2-proxy-rel-valkey by fullnameOverride, and
+##     sessionStorage.redis.standalone.connectionUrl names it literally.
+##   - Both read the same Secret, oauth2-proxy-redis-secret, key redis-password
+##     (delivered by External Secrets): Valkey for its default ACL user, oauth2-proxy
+##     for OAUTH2_PROXY_REDIS_PASSWORD.
+
+oauth2-proxy:
+  ## Client ID, client secret and cookie secret come from this Secret (keys client-id,
+  ## client-secret, cookie-secret), written by the Keycloak sync Job, not by Helm. With
+  ## it set the chart creates no Secret of its own.
+  config:
+    existingSecret: oauthproxy-client-secret
+    ## The oauth2_proxy.cfg file itself is set per environment (config.configFile).
+    ## Under alpha config, client-id and client-secret reach the provider only through
+    ## the $${OAUTH2_PROXY_CLIENT_ID} / $${OAUTH2_PROXY_CLIENT_SECRET} references in the
+    ## environment files; the env vars alone are not read.
+
+  ## Sessions live in the bundled Valkey. The chart turns this into
+  ## OAUTH2_PROXY_SESSION_STORE_TYPE, OAUTH2_PROXY_REDIS_CONNECTION_URL and
+  ## OAUTH2_PROXY_REDIS_PASSWORD, which take precedence over oauth2_proxy.cfg.
+  ## For an external store (GCP Memorystore), set valkey.enabled: false and point the URL
+  ## at it; not wired yet.
+  sessionStorage:
+    type: redis
+    redis:
+      existingSecret: oauth2-proxy-redis-secret
+      passwordKey: redis-password
+      clientType: standalone
+      standalone:
+        connectionUrl: redis://oauth2-proxy-rel-valkey:6379
+
+  ## Reloader restarts the proxy when a Secret or ConfigMap it references changes
+  ## (oauthproxy-client-secret, oauth2-proxy-redis-secret, its config). The proxy reads
+  ## the client, cookie and Redis secrets from env vars, which are fixed at pod start,
+  ## so without this a rotation breaks logins until a manual restart. Inert if
+  ## stakater/Reloader is not installed. A client-secret change from the Keycloak sync
+  ## Job now restarts the proxy twice (the Job does it too); harmless.
+  deploymentAnnotations:
+    reloader.stakater.com/auto: "true"
+
+  ## The chart's own Redis option (3 nodes and HAProxy) stays off; Valkey replaces it.
+  redis-ha:
+    enabled: false
+
+  ## Off, as before the switch (the chart default is a minAvailable: 1 PDB, which with
+  ## one replica would block every node drain).
+  podDisruptionBudget:
+    enabled: false
+
+  ## oauth2-proxy never calls the Kubernetes API (the wait-for-redis init container that
+  ## would is only used with redis-ha), so no token is mounted, as before the switch.
+  serviceAccount:
+    automountServiceAccountToken: false
+
+  ## Measured about 13Mi typical, 22Mi peak. No CPU limit.
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      memory: 128Mi
+
+  ## No NetworkPolicy (upstream default), like Keycloak. The proxy port is reachable
+  ## cluster-wide anyway; Istio STRICT mTLS and the AuthorizationPolicies are the controls.
+  ## Adding one later means also admitting 15020 from the prometheus namespace, or the
+  ## Istio merged-metrics scrape times out (up=0).
+
+valkey:
+  enabled: true
+
+  ## Pinned so the name does not depend on the release name; the oauth2-proxy
+  ## connectionUrl above uses it.
+  fullnameOverride: oauth2-proxy-rel-valkey
+
+  ## Reloader restarts Valkey when oauth2-proxy-redis-secret changes. Its init script
+  ## builds the ACL from the Secret once at pod start, so a rotated password is
+  ## otherwise never applied. Both Deployments restart together on a rotation; until
+  ## Valkey is back on the new password, new sessions fail for a few seconds. Sessions
+  ## already stored survive (persistence below, Recreate strategy).
+  workloadAnnotations:
+    reloader.stakater.com/auto: "true"
+
+  ## ACL auth. The default user is the one oauth2-proxy authenticates as (it sends a
+  ## password only), and the chart requires it to be defined when auth is on.
+  auth:
+    enabled: true
+    usersExistingSecret: oauth2-proxy-redis-secret
+    aclUsers:
+      default:
+        permissions: "~* &* +@all"
+        passwordKey: redis-password
+
+  ## Persistent, as the Bitnami Redis was, so a Valkey restart does not sign everyone
+  ## out. Default StorageClass (local-path on the Pi cluster).
+  persistence:
+    enabled: true
+    size: 1Gi
+
+  ## Measured about 7Mi typical, 14Mi peak. initResources covers the init container that
+  ## builds the ACL. No CPU limits.
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      memory: 128Mi
+  initResources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      memory: 128Mi
+
+  ## No NetworkPolicy (upstream default), as for the proxy above: Valkey is protected by
+  ## its ACL password and Istio STRICT mTLS.

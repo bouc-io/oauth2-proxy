@@ -1,0 +1,36 @@
+apiVersion: v2
+name: oauth2-proxy-chart
+description: >-
+  oauth2-proxy for the bouc.io platform, with its Valkey session store. An umbrella over
+  the official oauth2-proxy and Valkey charts, replacing the deprecated Bitnami chart.
+type: application
+
+# Version of this umbrella chart. Bump it on every change; published OCI chart versions
+# are immutable (see documentation/getting-started/CHART-VERSION-LEDGER.md).
+version: 0.1.2
+
+# The oauth2-proxy release this chart ships (the oauth2-proxy dependency's appVersion).
+appVersion: "7.15.6"
+
+keywords:
+  - oauth2-proxy
+  - oidc
+  - keycloak
+  - valkey
+  - kubernetes
+home: https://github.com/bouc-io
+sources:
+  - https://github.com/bouc-io/oauth2-proxy
+maintainers:
+  - name: bouc.io
+
+# Both pinned exactly. Chart.lock and charts/*.tgz are gitignored, as in the other chart
+# repos, so these pins are what makes every `helm dependency update` resolve the same.
+dependencies:
+  - name: oauth2-proxy
+    version: "10.7.4"
+    repository: https://oauth2-proxy.github.io/manifests
+  - name: valkey
+    version: "1.0.0"
+    repository: https://valkey.io/valkey-helm/
+    condition: valkey.enabled

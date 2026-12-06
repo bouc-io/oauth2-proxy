@@ -1,0 +1,210 @@
+## oauth2-proxy-chart: sandbox (GKE) values, layered on base.values.yaml.
+##
+## oauth2-proxy reads two files here, both per environment because they hold the hosts:
+##   - the ALPHA config (oauth2-proxy.alphaConfig.configData): the provider, the single
+##     static upstream (check-only since Phase 14) and the injected response headers. The chart renders it into the Secret
+##     oauth2-proxy-rel-alpha, mounts it at /etc/oauth2_proxy/oauth2_proxy.yml and passes
+##     --alpha-config. A change to it rolls the pod (checksum/alpha-config).
+##   - the LEGACY file (oauth2-proxy.config.configFile, oauth2_proxy.cfg): cookie,
+##     session, CSRF, routing and logging options, which alpha config does not cover. The
+##     chart mounts it at /etc/oauth2_proxy/oauth2_proxy.cfg and passes --config.
+## The two must not overlap: with --alpha-config, oauth2-proxy refuses to start if the
+## legacy file still sets a key alpha config took over ("has invalid keys: upstreams").
+## The 19 keys that moved (Phase 14, step 14.2, measured with the v7.15.6 binary):
+## backend_logout_url, client_id, code_challenge_method, oidc_issuer_url,
+## pass_access_token, pass_authorization_header, pass_host_header, pass_user_headers,
+## profile_url, provider, provider_display_name, scope, set_authorization_header,
+## set_xauthrequest, skip_auth_strip_headers, ssl_upstream_insecure_skip_verify,
+## upstream_timeout, upstreams, validate_url.
+##
+## Templating that reaches each file, in this order:
+##   - both: Flux post-build substitution fills in the CLUSTER_DOMAIN variable.
+##   - alpha: rendered with toYaml (no Helm tpl), then oauth2-proxy substitutes
+##     environment variables written $${VAR}. Those carry a doubled dollar sign here (and
+##     in this comment), so Flux leaves them alone and hands oauth2-proxy $${VAR}.
+##   - legacy: passed through Helm `tpl`, so it must never contain a double opening brace.
+## The single-brace {id_token} placeholder of backendLogoutURL is filled in by
+## oauth2-proxy itself and is safe in both (no dollar sign).
+
+oauth2-proxy:
+  ## Two proxy replicas on sandbox: sessions live in Valkey, so either pod answers any
+  ## check. Valkey itself stays at one (it holds the sessions). The base turns the PDB
+  ## off for the single local replica; null drops the chart default minAvailable: 1.
+  replicaCount: 2
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: null
+    maxUnavailable: 1
+
+  alphaConfig:
+    enabled: true
+    configData:
+      providers:
+        - id: Keycloak OIDC
+          name: Keycloak OIDC
+          provider: keycloak-oidc
+          # Not secrets in this file: oauth2-proxy substitutes them from the env vars the
+          # chart sets from oauthproxy-client-secret (config.requiredSecretKeys). Alpha
+          # config does NOT read those env vars on its own; without these two lines it
+          # refuses to start with "provider missing setting: client-id".
+          clientID: $${OAUTH2_PROXY_CLIENT_ID}
+          clientSecret: $${OAUTH2_PROXY_CLIENT_SECRET}
+          scope: openid phone offline_access email web-origins microprofile-jwt profile address roles
+          # PKCE (RFC 7636), Phase 5 step 5.1. The proxy sends code_challenge and
+          # code_challenge_method=S256 on the authorize redirect and the matching
+          # code_verifier on the back-channel token call, which binds the authorization
+          # code to the browser flow that started it. Worth having even though this is a
+          # confidential client with a secret: the secret proves WHICH client redeems the
+          # code, PKCE proves it is the SAME flow. Mandatory on the oauth2-proxy client in
+          # Keycloak since Phase 5 (Keycloak 26.3: the client's Settings tab, Capability
+          # config section, "PKCE Method"; in the realm file pkce.code.challenge.method),
+          # so removing this line breaks every login.
+          code_challenge_method: S256
+          loginURLParameters:
+            - name: approval_prompt
+              default:
+                - force
+          oidcConfig:
+            issuerURL: https://sso.${CLUSTER_DOMAIN}/realms/users
+            insecureAllowUnverifiedEmail: false
+            insecureSkipIssuerVerification: false
+            insecureSkipNonce: true
+            skipDiscovery: false
+            emailClaim: email
+            groupsClaim: groups
+            userIDClaim: email
+            audienceClaims:
+              - aud
+          profileURL: https://sso.${CLUSTER_DOMAIN}/realms/users/protocol/openid-connect/userinfo
+          validateURL: https://sso.${CLUSTER_DOMAIN}/realms/users/protocol/openid-connect/userinfo
+          useSystemTrustStore: false
+          skipClaimsFromProfileURL: false
+          # Real logout (Phase 5, step 5.1). /oauth2/sign_out on its own only deletes this
+          # proxy's cookie and its Valkey session; the Keycloak SSO session survives, so
+          # the next visit to a protected host signs the user straight back in without a
+          # prompt. With this set, the proxy also calls Keycloak's end-session endpoint
+          # itself, server to server, presenting the session's ID token as id_token_hint
+          # (OpenID Connect RP-Initiated Logout), which ends the SSO session. A failure is
+          # logged by the proxy and does NOT stop the local sign-out, so check the proxy
+          # log, not only the browser, when testing.
+          backendLogoutURL: https://sso.${CLUSTER_DOMAIN}/realms/users/protocol/openid-connect/logout?id_token_hint={id_token}
+
+      upstreamConfig:
+        proxyRawPath: false
+        # CHECK-ONLY since Phase 14 (step 14.4): this static 200 at "/" is the only
+        # upstream. oauth2-proxy proxies nothing any more; it answers Istio ext-authz
+        # checks (admin.${CLUSTER_DOMAIN}, and api.${CLUSTER_DOMAIN} for calls that bring
+        # no bearer) and serves the login endpoints (/oauth2/*). Istio routes
+        # api.${CLUSTER_DOMAIN} to the backends itself (the api VirtualService in
+        # infrastructure/istio), so an unregistered path answers 404 at the gateway and
+        # API paths are registered there only. Until step 14.4 this list also held the
+        # 20 path-routing upstreams of api.${CLUSTER_DOMAIN}, which made an unregistered
+        # API path answer an empty 200 from this entry.
+        # Why a static 200 (Phase 4): the provider sends the check at the ORIGINAL path,
+        # because envoyExtAuthzHttp has no pathPrefix, so oauth2-proxy handles it as an
+        # ordinary request: it authenticates, then looks for a matching upstream. With
+        # none, it returned its own Go "404 page not found" and Envoy read any non-2xx
+        # as DENY. Measured on local 2026-11-07: every ext-authz'd host failed with 404 UAEX
+        # ext_authz_denied, 19 bytes, which is exactly that string. A check answered here
+        # executes nothing, which is what makes checking api.${CLUSTER_DOMAIN} safe.
+        upstreams:
+          - id: static://200
+            path: /
+            static: true
+            staticCode: 200
+
+      # No injectRequestHeaders since step 14.4: they were added to requests proxied to
+      # an upstream, and there is none left. Never add an Authorization entry here with
+      # the ID token (it was pass_authorization_header, off since Phase 4): Envoy joined
+      # it to the caller's own as "Bearer <access>, Bearer <ID>", which jwt_authn and
+      # (since Phase 13) the services refuse, and an ID token is not an access token
+      # (RFC 9068).
+
+      # Headers added to every response the proxy produces, ext-authz check answers
+      # included. On ALLOW, istiod's headersToUpstreamOnAllow copies x-auth-request-user,
+      # x-auth-request-email and authorization from the check answer onto the request.
+      # X-Auth-Request-Access-Token was REMOVED in step 14.6 (the UIs no longer read it):
+      # no response a page can read may carry a token. For the same reason the gateway
+      # strips authorization (and x-auth-request-access-token, against a regression)
+      # from every /oauth2 route; the check answer does not pass through a route.
+      injectResponseHeaders:
+        - name: X-Auth-Request-User
+          values:
+            - claimSource:
+                claim: user
+        - name: X-Auth-Request-Email
+          values:
+            - claimSource:
+                claim: email
+        - name: X-Auth-Request-Preferred-Username
+          values:
+            - claimSource:
+                claim: preferred_username
+        - name: X-Auth-Request-Groups
+          values:
+            - claimSource:
+                claim: groups
+        # Phase 14 (step 14.2): the session's ACCESS token as a bearer, so a check answer
+        # carries it to the backend. Not the ID token that set_authorization_header used
+        # to return (off since Phase 8): the access token carries aud boucio-api, which
+        # the gateway and the backends require. For a caller that authenticated with its
+        # own bearer, the access token is that same bearer, but such callers skip the
+        # api.${CLUSTER_DOMAIN} check altogether (the ext-authz policy's `when`).
+        - name: Authorization
+          values:
+            - claimSource:
+                claim: access_token
+                prefix: "Bearer "
+
+  config:
+    configFile: |
+      email_domains = [ "*" ]
+      reverse_proxy = true
+      cookie_name = "__secure-boucio"
+      cookie_secure = true
+      # "lax" since Phase 5 (step 5.2), was "none". Every bouc.io host shares one
+      # registrable domain, so a UI on agent.${CLUSTER_DOMAIN} calling
+      # api.${CLUSTER_DOMAIN} is cross-ORIGIN (CORS applies) but same-SITE, and a Lax
+      # cookie is still sent there, on SSE, and on the top-level redirect back from
+      # sso.${CLUSTER_DOMAIN} that completes a login. What Lax removes is this cookie
+      # on requests started by OTHER sites, which "none" allowed. One layer of CSRF
+      # defence, not the whole of it (OWASP); the exact-origin CORS policy on the
+      # api host is the second. Applies to the CSRF cookie of the login flow too.
+      cookie_samesite = "lax"
+      cookie_httponly = true
+      cookie_refresh = "120m"
+
+      cookie_csrf_per_request = true
+      cookie_csrf_expire = "120m"
+
+      cookie_domains=[".${CLUSTER_DOMAIN}"] # Required so cookie can be read on all subdomains.
+      whitelist_domains=[".${CLUSTER_DOMAIN}"] # Required to allow redirection back to original requested target.
+
+      # Phase 13 (step 13.1): API paths answer 401 instead of redirecting to the
+      # Keycloak login. A page calling api.<domain> from script cannot follow a
+      # cross-origin 302 to sso.* (it surfaces as a CORS failure), so a signed-out or
+      # expired session must be a readable 401. Since Phase 14 this is what a signed-out
+      # ext-authz CHECK on api.${CLUSTER_DOMAIN} answers (the check carries the original
+      # path). Every API path family of the api VirtualService (infrastructure/istio) is
+      # listed EXCEPT /v1/api-docs: the Swagger UI is opened by a browser, so a
+      # signed-out visitor there must still be sent to the login page. Go regexp (RE2)
+      # has no lookahead, hence the explicit list; add a new API family here too.
+      # No end anchor on purpose: a "$" would meet Flux's variable substitution. The
+      # only cost is that a non-existent /v1/adminX also answers 401, not a redirect.
+      api_routes = [ "^/v1/(chats|assignments|tools|memories|distill|admin|config|portal)", "^/ollama/" ]
+
+      skip_provider_button = true
+      standard_logging = true
+      auth_logging = true
+      request_logging = true
+      # No session_store_type here on purpose. Sessions live in the bundled Valkey:
+      # oauth2-proxy.sessionStorage in base.values.yaml (type redis, the
+      # oauth2-proxy-rel-valkey connection URL, the oauth2-proxy-redis-secret password)
+      # becomes the OAUTH2_PROXY_SESSION_STORE_TYPE, OAUTH2_PROXY_REDIS_CONNECTION_URL
+      # and OAUTH2_PROXY_REDIS_PASSWORD env vars, and oauth2-proxy gives env precedence
+      # over this file. The browser cookie is only a ticket; the tokens stay in Valkey.
+      silence_ping_logging = true
+      skip_jwt_bearer_tokens = true
+      # Applies to the proxy's own calls to sso.${CLUSTER_DOMAIN} (OIDC discovery, token,
+      # userinfo, logout), whose certificate is self-signed on local and sandbox.
+      ssl_insecure_skip_verify = true
