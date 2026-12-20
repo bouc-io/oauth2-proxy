@@ -1,0 +1,5 @@
+*-secret.yaml
+
+# Chart dependencies (fetched by helm dependency update; versions pinned in Chart.yaml)
+**/charts/*.tgz
+*.lock
